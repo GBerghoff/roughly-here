@@ -1,3 +1,4 @@
+import { de } from './de';
 import { en } from './en';
 import { ja } from './ja';
 import { ko } from './ko';
@@ -9,6 +10,7 @@ export type { CompassDir, Locale, Strings };
 
 export const LANG_OPTIONS: readonly { value: Locale; short: string; label: string }[] = [
   { value: 'en', short: 'EN', label: 'English' },
+  { value: 'de', short: 'DE', label: 'Deutsch' },
   { value: 'ja', short: '日本語', label: '日本語' },
   { value: 'zh-Hans', short: '简体', label: '简体中文' },
   { value: 'zh-Hant', short: '繁體', label: '繁體中文' },
@@ -17,6 +19,7 @@ export const LANG_OPTIONS: readonly { value: Locale; short: string; label: strin
 
 const DICTS: Record<Locale, Strings> = {
   en,
+  de,
   ja,
   'zh-Hans': zhHans,
   'zh-Hant': zhHant,
@@ -24,13 +27,14 @@ const DICTS: Record<Locale, Strings> = {
 };
 
 const KEY = 'sol-lang';
-const VALID = new Set<Locale>(['en', 'ja', 'zh-Hans', 'zh-Hant', 'ko']);
+const VALID = new Set<Locale>(['en', 'de', 'ja', 'zh-Hans', 'zh-Hant', 'ko']);
 
 export function normalizeLocale(raw: string | null | undefined): Locale | null {
   if (!raw) return null;
   const trimmed = raw.trim();
   if (VALID.has(trimmed as Locale)) return trimmed as Locale;
   const lower = trimmed.toLowerCase();
+  if (lower === 'de' || lower.startsWith('de-')) return 'de';
   if (lower.startsWith('ja')) return 'ja';
   if (lower.startsWith('ko')) return 'ko';
   if (
@@ -213,13 +217,35 @@ export function localizeCountry(englishCountry: string): string {
   return dn?.of(code) ?? englishCountry;
 }
 
+const GERMAN_CITIES: Record<string, string> = {
+  Hanover: 'Hannover',
+  Cologne: 'Köln',
+  Munich: 'München',
+  Nuremberg: 'Nürnberg',
+  Vienna: 'Wien',
+  Zurich: 'Zürich',
+  Geneva: 'Genf',
+  Warsaw: 'Warschau',
+  Milan: 'Mailand',
+  Turin: 'Turin',
+  Prague: 'Prag',
+  Brussels: 'Brüssel',
+  Copenhagen: 'Kopenhagen',
+  Strasbourg: 'Straßburg',
+};
+
+function localizeCity(city: string): string {
+  return current === 'de' ? (GERMAN_CITIES[city] ?? city) : city;
+}
+
 export function formatCountrySuffix(city: string, rawCountry: string): string {
   const localized = localizeCountry(rawCountry);
   if (!localized || localized.trim().toLowerCase() === city.trim().toLowerCase()) return '';
-  const sep = current === 'en' ? ', ' : current === 'ja' ? '・' : ' · ';
+  const sep = current === 'en' || current === 'de' ? ', ' : current === 'ja' ? '・' : ' · ';
   return `${sep}${localized}`;
 }
 
 export function formatPlace(city: string, rawCountry: string): string {
-  return `${city}${formatCountrySuffix(city, rawCountry)}`;
+  const displayCity = localizeCity(city);
+  return `${displayCity}${formatCountrySuffix(displayCity, rawCountry)}`;
 }

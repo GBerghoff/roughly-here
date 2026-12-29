@@ -50,6 +50,10 @@ describe('i18n', () => {
   });
 
   it('normalizes browser languages and keeps zh-Hant and zh-Hans separate', () => {
+    expect(normalizeLocale('de')).toBe('de');
+    expect(normalizeLocale('de-DE')).toBe('de');
+    expect(normalizeLocale('de-AT')).toBe('de');
+    expect(normalizeLocale('de-CH')).toBe('de');
     expect(normalizeLocale('ja-JP')).toBe('ja');
     expect(normalizeLocale('ko-KR')).toBe('ko');
     expect(normalizeLocale('zh-TW')).toBe('zh-Hant');
@@ -61,6 +65,7 @@ describe('i18n', () => {
     expect(normalizeLocale('zh')).toBe('zh-Hans');
     expect(normalizeLocale('fr-FR')).toBeNull();
 
+    expect(suggestedLang(['de-DE', 'en-US'])).toBe('de');
     expect(suggestedLang(['ja-JP', 'en-US'])).toBe('ja');
     expect(suggestedLang(['zh-TW'])).toBe('zh-Hant');
     expect(suggestedLang(['zh-CN'])).toBe('zh-Hans');
@@ -85,6 +90,13 @@ describe('i18n', () => {
   });
 
   it('localizes countries, compass directions, and X share captions', () => {
+    setLang('de');
+    expect(localizeDir('NE')).toBe('NO');
+    expect(localizeCountry('Germany')).toBe('Deutschland');
+    expect(formatPlace('Munich', 'Germany')).toBe('München, Deutschland');
+    expect(formatPlace('Vienna', 'Austria')).toBe('Wien, Österreich');
+    expect(shareCaption(makeEstimate('Munich', 'Germany'))).toContain('München');
+
     setLang('ja');
     expect(localizeDir('NE')).toBe('北東');
     expect(localizeCountry('Japan')).toBe('日本');
@@ -149,7 +161,7 @@ describe('i18n', () => {
     expect(tw.findMoreOn.after).toBe('');
     expect(tw.aboutInspiredBy.after).toBe('');
 
-    for (const locale of ['en', 'ja', 'zh-Hans', 'zh-Hant', 'ko'] as const) {
+    for (const locale of ['en', 'de', 'ja', 'zh-Hans', 'zh-Hant', 'ko'] as const) {
       setLang(locale);
       const s = t();
       const vpn = s.vpnRuledOutParts('1,200', 'km');
