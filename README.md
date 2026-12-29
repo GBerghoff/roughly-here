@@ -28,7 +28,7 @@ npm run build      # static site in dist/
 
 Set `VITE_SITE_URL` in `.env.local` before building for your own domain, or add your own HTTPS anchors in `src/anchors/own.json`.
 
-**URL switches:** `?sim=Tokyo` · `?sim=Tokyo&vpn=Amsterdam` · `?2d` · `?lang=ja` (`en`, `ja`, `zh-Hans`, `zh-Hant`, `ko`) · `?debug` · `?debug&all`
+**URL switches:** `?sim=Tokyo` · `?sim=Tokyo&vpn=Amsterdam` · `?2d` · `?lang=ja` (`en`, `de`, `ja`, `zh-Hans`, `zh-Hant`, `ko`) · `?debug` · `?debug&all`
 
 ## Privacy
 
