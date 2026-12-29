@@ -1180,16 +1180,6 @@
     "uncertaintyKm": 100
   },
   {
-    "id": "linode-br-gru-1",
-    "provider": "linode",
-    "city": "Sao Paulo",
-    "country": "Brazil",
-    "lat": -23.55,
-    "lon": -46.63,
-    "url": "https://br-gru-1.linodeobjects.com/",
-    "uncertaintyKm": 100
-  },
-  {
     "id": "linode-nl-ams-1",
     "provider": "linode",
     "city": "Amsterdam",
