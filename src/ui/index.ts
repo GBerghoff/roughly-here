@@ -108,7 +108,8 @@ export function createUI(root: HTMLElement, handlers: UIHandlers): UIHandle {
     type: 'button',
     hidden: '',
   });
-  resultBar.append(resultToggle, resultMiniShare);
+  const heroLead = el('span', 'sol-result-lead');
+  resultBar.append(heroLead, resultToggle, resultMiniShare);
 
   const waiting = el('div', 'sol-result-waiting');
   const waitingTitle = el('h2', 'sol-result-waiting-title');
@@ -132,7 +133,6 @@ export function createUI(root: HTMLElement, handlers: UIHandlers): UIHandle {
   const heroUnit = el('span', 'sol-result-unit', units());
   heroNum.append(radiusEl, heroUnit);
   const heroText = el('div', 'sol-result-text');
-  const heroLead = el('span', 'sol-result-lead');
   const heroPlace = el('span', 'sol-result-place');
   const heroBeforeEl = document.createTextNode('');
   const cityEl = el('b', 'sol-result-city');
@@ -141,7 +141,7 @@ export function createUI(root: HTMLElement, handlers: UIHandlers): UIHandle {
   heroPlace.append(heroBeforeEl, cityEl, countryEl, heroAfterEl);
   heroText.append(heroPlace);
   const breakdownEl = el('p', 'sol-result-breakdown', '');
-  hero.append(heroLead, heroNum, heroText, breakdownEl);
+  hero.append(heroNum, heroText, breakdownEl);
 
   const stats = el('dl', 'sol-stats');
   const latEl = el('span', undefined, '—');
