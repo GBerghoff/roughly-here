@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { attachTruthToLatest, clearHistory, loadHistory, recordRun, summarizeHistory, type RunRecord } from './history';
+import { attachTruthToRun, clearHistory, loadHistory, recordRun, summarizeHistory, type RunRecord } from './history';
 
 function makeMemoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -51,12 +51,41 @@ describe('history', () => {
     expect(loaded[0].city).toBe('City 6');
     expect(loaded[24].city).toBe('City 30');
 
-    const updated = attachTruthToLatest(42.356);
+    const updated = attachTruthToRun(loaded[24], 42.356);
     expect(updated[24].truthKm).toBe(42.36);
     expect(loadHistory()[24].truthKm).toBe(42.36);
 
     clearHistory();
     expect(loadHistory()).toEqual([]);
+  });
+
+  it('attaches a comparison to its original run rather than a later run in another tab', () => {
+    const first = sample(1);
+    const second = { ...sample(2), lat: 35.68, lon: 139.69 };
+    recordRun(first);
+    recordRun(second);
+
+    const saved = attachTruthToRun(first, 42.356);
+    expect(saved.map((r) => r.truthKm)).toEqual([42.36, undefined]);
+    expect(loadHistory().map((r) => r.truthKm)).toEqual([42.36, undefined]);
+
+    attachTruthToRun(second, 100);
+    expect(loadHistory().map((r) => r.truthKm)).toEqual([42.36, 100]);
+  });
+
+  it('does not attach a delayed comparison to another run after clearing or eviction', () => {
+    const first = sample(1);
+    recordRun(first);
+    clearHistory();
+    recordRun(sample(2));
+    expect(attachTruthToRun(first, 25)).toEqual([sample(2)]);
+
+    recordRun(first);
+    for (let i = 3; i <= 27; i++) recordRun(sample(i));
+    const before = loadHistory();
+    expect(before.some((r) => r.at === first.at)).toBe(false);
+    expect(attachTruthToRun(first, 25)).toEqual(before);
+    expect(loadHistory()).toEqual(before);
   });
 
   it('ignores corrupt localStorage data safely', () => {
@@ -106,7 +135,7 @@ describe('history', () => {
     recordRun(sample(1));
     expect(loadHistory().map((r) => r.city)).toEqual(['City 1']);
 
-    attachTruthToLatest(12.345);
+    attachTruthToRun(sample(1), 12.345);
     expect(loadHistory()[0].truthKm).toBe(12.35);
 
     clearHistory();
