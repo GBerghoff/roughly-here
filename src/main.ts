@@ -29,7 +29,7 @@ import { createTruth } from './truth';
 import { createNetwork, type Network, type Route } from './network';
 import { loadCables, loadNetwork, loadPeople, type CableRecord } from './data';
 import { FIBRE_KM_PER_MS, haversineKm, latLonToVec3, vec3ToLatLon } from './geo';
-import { attachTruthToLatest, clearHistory, loadHistory, recordRun } from './history';
+import { attachTruthToRun, clearHistory, loadHistory, recordRun, type RunRecord } from './history';
 import { playFinish, playRingLock, resetSoundState } from './sound';
 import { onLang, t } from './i18n';
 import { onUnits } from './units';
@@ -366,6 +366,7 @@ async function boot() {
   let isSimNote = false;
   let coarseTimerMs = 0;
   let runHistory = loadHistory();
+  let currentHistoryRun: RunRecord | null = null;
   let accumulate = false;
   let accumulatedPings: PingResult[] = [];
   let accumulatedRuns = 0;
@@ -462,8 +463,8 @@ async function boot() {
     const km = haversineKm(finalResult.estimate.center, truth);
     view.setTruth(truth, finalResult.estimate.center);
     ui.setTruth({ km, accuracyKm: truth.accuracyKm });
-    if (simParams.mode !== 'simulated') {
-      runHistory = attachTruthToLatest(km);
+    if (currentHistoryRun) {
+      runHistory = attachTruthToRun(currentHistoryRun, km);
       ui.setHistory(runHistory);
     }
     if (focusCamera) {
@@ -569,6 +570,7 @@ async function boot() {
     followAt = 0;
     handsOn = false;
     finalResult = null;
+    currentHistoryRun = null;
     lastVpn = null;
     truth = null;
     view.reset();
@@ -648,7 +650,7 @@ async function boot() {
         ui.setAccumulate(false, 0);
       }
       if (simParams.mode !== 'simulated') {
-        runHistory = recordRun({
+        currentHistoryRun = {
           at: Date.now(),
           city: est.nearestCity.name,
           country: est.nearestCity.country,
@@ -657,7 +659,8 @@ async function boot() {
           radiusKm: est.radiusKm,
           reachKm: reachKm(est),
           overheadMs: est.overheadMs,
-        });
+        };
+        runHistory = recordRun(currentHistoryRun);
         ui.setHistory(runHistory);
       }
       ui.setFinal(true);
@@ -775,6 +778,7 @@ async function boot() {
     geoGen++;
     setActiveRun(false);
     finalResult = null;
+    currentHistoryRun = null;
     lastVpn = null;
     truth = null;
     accumulatedPings = [];

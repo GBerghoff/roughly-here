@@ -100,14 +100,27 @@ export function recordRun(rec: RunRecord): RunRecord[] {
   return next;
 }
 
-export function attachTruthToLatest(truthKm: number): RunRecord[] {
-  if (!Number.isFinite(truthKm) || truthKm < 0) return loadHistory();
+/** Attach the GPS miss to the measurement that was actually compared, even if another tab ran later. */
+export function attachTruthToRun(target: RunRecord, truthKm: number): RunRecord[] {
   const runs = loadHistory();
-  if (runs.length === 0) return runs;
-  const last = runs[runs.length - 1];
+  if (!Number.isFinite(truthKm) || truthKm < 0) return runs;
+  const index = runs.findIndex(
+    (r) =>
+      r.at === target.at &&
+      r.city === target.city &&
+      r.country === target.country &&
+      r.lat === target.lat &&
+      r.lon === target.lon &&
+      r.radiusKm === target.radiusKm &&
+      r.reachKm === target.reachKm &&
+      r.overheadMs === target.overheadMs,
+  );
+  // The original run may have been cleared or evicted while the GPS request was pending.
+  if (index === -1) return runs;
+  const record = runs[index];
   const rounded = +truthKm.toFixed(2);
-  if (last.truthKm !== undefined && Math.abs(last.truthKm - rounded) < 1e-6) return runs;
-  runs[runs.length - 1] = { ...last, truthKm: rounded };
+  if (record.truthKm !== undefined && Math.abs(record.truthKm - rounded) < 1e-6) return runs;
+  runs[index] = { ...record, truthKm: rounded };
   save(runs);
   return runs;
 }
