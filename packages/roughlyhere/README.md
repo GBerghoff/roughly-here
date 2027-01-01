@@ -4,7 +4,7 @@ Latency-based geolocation from network round-trip times alone — no GPS, no IP 
 
 Built from the core solver powering [roughlyhere.com](https://roughlyhere.com). Zero runtime dependencies, MIT license, dual ESM + CJS with full TypeScript declarations (`DOM` or `@types/node >= 18` lib types, including `exactOptionalPropertyTypes: true`). Works in browsers, Node.js (`>= 18`), Bun, and edge runtimes.
 
-> **Status (`0.1.0`):** Pre-1.0 API. Minor breaking refinements may occur before `1.0.0`, though core semantics and exports are tested and used in production on roughlyhere.com.
+> **Status (`0.1.x`):** Pre-1.0 API. Minor breaking refinements may occur before `1.0.0`, though core semantics and exports are tested and used in production on roughlyhere.com.
 
 ## Install
 
