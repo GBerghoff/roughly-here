@@ -1,8 +1,8 @@
 // Decides which servers to time, so that a visit asks as little of other people's servers as it can.
 // A few scouts spread round the world give a rough fix; after that only servers near the fix are
 // asked, because a far server can only repeat what the scouts already said.
-import { haversineKm } from '../geo';
-import type { Anchor, LatLon } from '../types';
+import { haversineKm } from '../geoMath';
+import type { Anchor, LatLon } from '../coreTypes';
 
 /** Scouts in the first round, spread as evenly round the world as the list allows. */
 export const SCOUTS = 18;

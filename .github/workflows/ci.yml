@@ -26,3 +26,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run build:sdk
+      - name: Smoke-test packed SDK tarball
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          TGZ="$(npm pack --pack-destination "$TMP_DIR" ./packages/roughlyhere | tail -n1)"
+          mkdir -p "$TMP_DIR/consumer"
+          cd "$TMP_DIR/consumer"
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund "$TMP_DIR/$TGZ"
+          node --input-type=module -e "import { estimate, checkClaim } from 'roughlyhere'; const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
+          node -e "const { estimate, checkClaim } = require('roughlyhere'); const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"

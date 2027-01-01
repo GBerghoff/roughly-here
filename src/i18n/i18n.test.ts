@@ -23,7 +23,9 @@ function makeEstimate(city = 'Tokyo', country = 'Japan'): Estimate {
     nearestCity: { name: city, country, lat: 35.68, lon: 139.69 },
     nearestCityKm: 20,
     feasibleAreaKm2: 12000,
+    feasible: true,
     calibrated: [],
+    pruned: [],
   };
 }
 

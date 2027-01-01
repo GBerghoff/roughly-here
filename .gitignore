@@ -8,3 +8,4 @@ dist/
 .DS_Store
 # recordings are large; attach them to posts or releases instead
 screenshots/*.mp4
+*.tgz

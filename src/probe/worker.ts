@@ -4,6 +4,7 @@ interface ProbeRequest {
   id: number;
   url: string;
   timeoutMs: number;
+  redirect?: RequestRedirect;
 }
 
 interface AbortRequest {
@@ -18,6 +19,7 @@ interface AbortAllRequest {
 type WorkerMessage = ProbeRequest | AbortRequest | AbortAllRequest;
 
 const MAX_TIMING_CACHE = 512;
+const MAX_TIMER_MS = 2_147_483_647;
 const controllers = new Map<number, AbortController>();
 const timingCache = new Map<string, PerformanceResourceTiming>();
 
@@ -57,19 +59,41 @@ function lookupTiming(full: string): PerformanceResourceTiming | undefined {
     timingCache.delete(full);
     return cached;
   }
-  const list = performance.getEntriesByName?.(full);
-  return list && list.length > 0 ? (list[list.length - 1] as PerformanceResourceTiming) : undefined;
+  try {
+    const list = performance.getEntriesByName?.(full, 'resource');
+    return list && list.length > 0 ? (list[list.length - 1] as PerformanceResourceTiming) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function bust(url: string): string {
-  return url + (url.includes('?') ? '&' : '?') + 'r=' + Math.random().toString(36).slice(2);
+  const token = Math.random().toString(36).slice(2);
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    parsed.searchParams.append('r', token);
+    return parsed.href;
+  } catch {
+    const hashIdx = url.indexOf('#');
+    const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+    return base + (base.includes('?') ? '&' : '?') + 'r=' + token;
+  }
+}
+
+function clampTimeout(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return 6000;
+  return Math.max(1, Math.min(MAX_TIMER_MS, Math.round(ms)));
 }
 
 self.addEventListener('message', async (ev: MessageEvent<WorkerMessage>) => {
   const msg = ev.data;
+  if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'abort') {
-    controllers.get(msg.id)?.abort();
-    controllers.delete(msg.id);
+    if (typeof msg.id === 'number') {
+      controllers.get(msg.id)?.abort();
+      controllers.delete(msg.id);
+    }
     return;
   }
   if (msg.type === 'abortAll') {
@@ -77,23 +101,34 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerMessage>) => {
     controllers.clear();
     return;
   }
+  if (msg.type !== 'probe' || typeof msg.id !== 'number' || typeof msg.url !== 'string') {
+    return;
+  }
 
-  const { id, url, timeoutMs } = msg;
+  const { id, url, timeoutMs, redirect } = msg;
   const full = bust(url);
+  controllers.get(id)?.abort();
   const ctl = new AbortController();
   controllers.set(id, ctl);
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const timer = setTimeout(() => ctl.abort(), clampTimeout(timeoutMs));
   try {
     const t0 = performance.now();
-    await fetch(full, {
+    const init: RequestInit = {
       method: 'HEAD',
       mode: 'no-cors',
       cache: 'no-store',
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
       signal: ctl.signal,
-    });
+    };
+    if (redirect !== undefined) init.redirect = redirect;
+    const res = await fetch(full, init);
     const wall = performance.now() - t0;
+    if (res && res.type !== 'opaque' && res.status !== 0 && !res.ok) {
+      void res.body?.cancel?.().catch(() => {});
+      self.postMessage({ id, error: true, reason: `HTTP ${res.status}` });
+      return;
+    }
     let rttMs = wall > 0 ? wall : NaN;
     let tao = false;
     let entry = lookupTiming(full);
@@ -105,15 +140,20 @@ self.addEventListener('message', async (ev: MessageEvent<WorkerMessage>) => {
     if (entry && entry.requestStart > 0 && entry.responseStart > entry.requestStart) {
       rttMs = entry.responseStart - entry.requestStart;
       tao = true;
-    } else if (entry && entry.responseEnd > entry.fetchStart && entry.fetchStart > 0) {
+    } else if (!Number.isFinite(rttMs) && entry && entry.responseEnd > entry.fetchStart && entry.fetchStart > 0) {
       const dur = entry.responseEnd - entry.fetchStart;
-      if (dur > 0 && (!Number.isFinite(rttMs) || dur < rttMs)) rttMs = dur;
+      if (dur > 0) rttMs = dur;
     }
     self.postMessage({ id, rttMs, tao });
-  } catch {
-    self.postMessage({ id, error: true });
+  } catch (err) {
+    const reason = ctl.signal.aborted
+      ? `Probe timed out after ${clampTimeout(timeoutMs)}ms`
+      : err instanceof Error && err.message
+        ? err.message
+        : 'Probe failed';
+    self.postMessage({ id, error: true, reason });
   } finally {
     clearTimeout(timer);
-    controllers.delete(id);
+    if (controllers.get(id) === ctl) controllers.delete(id);
   }
 });

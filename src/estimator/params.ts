@@ -1,5 +1,4 @@
 // Settings for the ping simulator (used by the tests and by ?sim in the address bar).
-import { ANCHORS } from './data';
 
 export interface SimParams {
   mode: 'live' | 'simulated';
@@ -23,6 +22,6 @@ export const simParams: SimParams = {
   lastMileMs: 8,
   routeInflation: 1.6,
   jitterMs: 3,
-  anchorCount: ANCHORS.length,
+  anchorCount: 40,
   seed: 1,
 };

@@ -6,9 +6,11 @@
   "scripts": {
     "dev": "vite",
     "build": "npm run typecheck && vite build",
+    "build:sdk": "node scripts/build-sdk.mjs",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit && tsc -p functions/tsconfig.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p functions/tsconfig.json --noEmit && tsc -p packages/roughlyhere/tsconfig.json --noEmit",
     "test": "vitest run",
+    "test:sdk": "vitest run packages/roughlyhere",
     "check-anchors": "node scripts/check-anchors.mjs scripts/anchor-candidates.json --write src/anchors/public.json",
     "verify-anchors": "node scripts/verify-anchors-global.mjs",
     "build-cables": "node scripts/build-cable-trunks.mjs && node scripts/build-network.mjs",
