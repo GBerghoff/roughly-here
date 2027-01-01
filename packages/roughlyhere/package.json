@@ -1,5 +1,5 @@
 {
-  "name": "roughlyhere",
+  "name": "@gberghoff/roughlyhere",
   "version": "0.1.0",
   "description": "Latency-based geolocation from network round-trip times alone — no GPS, no IP lookup.",
   "license": "MIT",

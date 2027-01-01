@@ -12,7 +12,7 @@ const pkgDir = path.join(root, 'packages', 'roughlyhere');
 const distDir = path.join(pkgDir, 'dist');
 const probeIndexPath = path.resolve(root, 'src', 'probe', 'index.ts').replaceAll('\\', '/').toLowerCase();
 const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-const BANNER = `/*! roughlyhere v${pkgJson.version} | MIT | https://github.com/GBerghoff/roughly-here */\n`;
+const BANNER = `/*! ${pkgJson.name} v${pkgJson.version} | MIT | https://github.com/GBerghoff/roughly-here */\n`;
 
 /** Strips the web app's module-URL worker fallback so the SDK uses only its injected Blob worker. */
 function stripModuleWorkerPlugin() {

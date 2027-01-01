@@ -66,8 +66,8 @@ jobs:
           cd "$TMP_DIR/consumer"
           npm init -y >/dev/null 2>&1
           npm install --no-audit --no-fund "$TMP_DIR/$TGZ"
-          node --input-type=module -e "import { estimate, checkClaim } from 'roughlyhere'; const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
-          node -e "const { estimate, checkClaim } = require('roughlyhere'); const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
+          node --input-type=module -e "import { estimate, checkClaim } from '@gberghoff/roughlyhere'; const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
+          node -e "const { estimate, checkClaim } = require('@gberghoff/roughlyhere'); const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
       - name: Publish to npm with provenance
         working-directory: packages/roughlyhere
         run: |
