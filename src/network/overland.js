@@ -23,7 +23,7 @@ const DEG = Math.PI / 180;
  */
 export function isOverLand(ax, ay, az, bx, by, bz, isLand, checkEndpoints = true) {
   let dot = ax * bx + ay * by + az * bz;
-  if (dot < COS_MAX_LAND) return false;
+  if (!Number.isFinite(dot) || dot < COS_MAX_LAND) return false;
   if (dot > 1) dot = 1;
   else if (dot < -1) dot = -1;
   if (checkEndpoints) {

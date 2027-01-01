@@ -1,0 +1,77 @@
+name: Publish SDK
+
+on:
+  push:
+    tags:
+      - 'pkg-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-sdk
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:sdk
+      - name: Verify release commit and tag
+        run: |
+          set -euo pipefail
+          git fetch origin main --depth=200 || true
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "Refusing to publish commit not reachable from origin/main"
+            exit 1
+          fi
+          PKG_VER="$(node -p "require('./packages/roughlyhere/package.json').version")"
+          if [[ "${GITHUB_REF}" == refs/tags/pkg-v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#pkg-v}"
+            if [ "$TAG_VER" != "$PKG_VER" ]; then
+              echo "Tag version ($TAG_VER) does not match packages/roughlyhere/package.json ($PKG_VER)"
+              exit 1
+            fi
+          fi
+          if [[ "$PKG_VER" == *-* ]]; then
+            echo "dist_tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify npm CLI supports Trusted Publishing
+        run: |
+          set -euo pipefail
+          NPM_VER="$(npm -v)"
+          echo "npm version: $NPM_VER"
+          node -e "const [maj, min, pat] = process.argv[1].split('.').map(Number); if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && pat < 1)))) { console.error('npm >= 11.5.1 required for OIDC Trusted Publishing'); process.exit(1); }" "$NPM_VER"
+      - name: Smoke-test packed tarball
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          TGZ="$(npm pack --pack-destination "$TMP_DIR" ./packages/roughlyhere | tail -n1)"
+          mkdir -p "$TMP_DIR/consumer"
+          cd "$TMP_DIR/consumer"
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund "$TMP_DIR/$TGZ"
+          node --input-type=module -e "import { estimate, checkClaim } from 'roughlyhere'; const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
+          node -e "const { estimate, checkClaim } = require('roughlyhere'); const p = [{ anchor: { id: 'iad', lat: 39.04, lon: -77.49 }, rttMs: 18 }, { anchor: { id: 'cmh', lat: 39.96, lon: -83 }, rttMs: 11 }, { anchor: { id: 'dfw', lat: 32.78, lon: -96.8 }, rttMs: 36 }, { anchor: { id: 'sjc', lat: 37.34, lon: -121.89 }, rttMs: 62 }]; const e = estimate(p); if (!e.nearestCity.name || !checkClaim({ lat: 52.37, lon: 4.9 }, p).ruledOut) process.exit(1);"
+      - name: Publish to npm with provenance
+        working-directory: packages/roughlyhere
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAG="latest"
+          if [[ "$PKG_VER" == *-* ]]; then TAG="next"; fi
+          npm publish --provenance --access public --tag "$TAG"

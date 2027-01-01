@@ -1,6 +1,6 @@
 // Latency geolocation: pure maths plus the ping simulator. No rendering here.
-import { decodeBase64, EARTH_RADIUS_KM, FIBRE_KM_PER_MS, haversineKm, MAX_FIBRE_KM_PER_MS, MAX_SURFACE_KM } from '../geo';
-import type { Anchor, City, Estimate, LatLon, PingResult, SimulationRun, VpnVerdict } from '../types';
+import { decodeBase64, EARTH_RADIUS_KM, FIBRE_KM_PER_MS, haversineKm, MAX_FIBRE_KM_PER_MS, MAX_SURFACE_KM } from '../geoMath';
+import type { Anchor, City, Estimate, LatLon, PingResult, SimulationRun, VpnVerdict } from '../coreTypes';
 import { ANCHORS, CITIES } from './data';
 import { simParams } from './params';
 import type { Network } from '../network';
@@ -8,6 +8,46 @@ import type { Network } from '../network';
 export { ANCHORS, CITIES };
 
 const DEG = Math.PI / 180;
+
+export interface SolverTuning {
+  /**
+   * How much a spot on land is favoured over open sea, in log-likelihood units (1 is roughly a
+   * one-sigma nudge). Deliberately weak: someone on a ship or a satellite link really can be at sea,
+   * so the sea is never ruled out, it only loses ties.
+   */
+  landBonus: number;
+  /**
+   * How much a built-up spot (bright at night) is favoured over a dark one, in the same units; a
+   * city centre gets the full amount, a small town a share of it. Also weak: it settles which part
+   * of the likely area to name, it cannot drag the answer out of that area.
+   */
+  peopleBonus: number;
+  /**
+   * Reduce the weight of late replies (detours, busy servers) and implausibly early
+   * per-trip estimates when the trip count is uncertain. 0 disables this weighting.
+   */
+  slowTolerance: number;
+  /** Extra path length on the first NEAR_KM of any route, as a share: short routes wander more than long ones. */
+  nearExtra: number;
+  /** How strongly mapped undersea-cable detours from network.json fold into expected travel time (0 disables). */
+  cableRouting: number;
+}
+
+const DEFAULT_TUNING: Readonly<SolverTuning> = {
+  landBonus: 1,
+  peopleBonus: 1.5,
+  slowTolerance: 1,
+  nearExtra: 0.2,
+  cableRouting: 1,
+};
+
+interface SolverContext {
+  readonly network: Network | null;
+  readonly people: PeopleGrid | null;
+  readonly tuning: SolverTuning;
+  readonly cities: readonly City[];
+  getCoarsePrior(): Float32Array | null;
+}
 
 // ---------- the estimator's fixed assumptions ----------
 // These are deliberately NOT read from simParams: the estimator does not know the
@@ -45,12 +85,30 @@ export function setPeople(p: PeopleGrid | null): void {
   coarsePrior = null;
 }
 
+const MAX_PEOPLE_CELLS = 16_777_216;
+const MAX_PEOPLE_B64_CHARS = 24_000_000;
+
 /** Decodes the people.json data file (supports raw bytes or `rle0` zero-run compression). */
 export function decodePeople(file: { w: number; h: number; encoding?: string; data: string }): PeopleGrid {
-  if (!Number.isInteger(file.w) || file.w <= 0 || !Number.isInteger(file.h) || file.h <= 0 || typeof file.data !== 'string') {
-    throw new Error('people.json has invalid dimensions or data');
+  if (typeof file !== 'object' || file === null || Array.isArray(file)) {
+    throw new TypeError('people.json must be an object');
+  }
+  if (typeof file.w !== 'number' || typeof file.h !== 'number' || typeof file.data !== 'string') {
+    throw new TypeError('people.json has invalid dimensions or data');
+  }
+  if (!Number.isInteger(file.w) || file.w <= 0 || !Number.isInteger(file.h) || file.h <= 0) {
+    throw new RangeError('people.json dimensions must be positive integers');
   }
   const expected = file.w * file.h;
+  if (!Number.isSafeInteger(expected) || expected > MAX_PEOPLE_CELLS) {
+    throw new RangeError(`people.json cell count exceeds maximum (${MAX_PEOPLE_CELLS})`);
+  }
+  if (file.data.length > MAX_PEOPLE_B64_CHARS) {
+    throw new RangeError('people.json data exceeds maximum allowed length');
+  }
+  if (file.encoding !== undefined && file.encoding !== 'raw' && file.encoding !== 'rle0') {
+    throw new RangeError(`people.json has unsupported encoding "${String(file.encoding)}"`);
+  }
   const raw = decodeBase64(file.data);
   if (file.encoding === 'rle0') {
     const data = new Uint8Array(expected);
@@ -64,28 +122,34 @@ export function decodePeople(file: { w: number; h: number; encoding?: string; da
         data[out++] = b;
       }
     }
-    if (out < expected) throw new Error(`people.json rle0 truncated (${out} < ${expected})`);
+    if (out < expected) throw new RangeError(`people.json rle0 truncated (${out} < ${expected})`);
     return { w: file.w, h: file.h, data };
   }
-  if (raw.length < expected) throw new Error(`people.json raw data truncated (${raw.length} < ${expected})`);
-  return { w: file.w, h: file.h, data: raw };
+  if (raw.length < expected) throw new RangeError(`people.json raw data truncated (${raw.length} < ${expected})`);
+  return { w: file.w, h: file.h, data: raw.length === expected ? raw : raw.slice(0, expected) };
 }
 
-function ensureCoarsePrior(): Float32Array | null {
-  if (!network && !people) return null;
-  if (coarsePrior) return coarsePrior;
+function buildCoarsePrior(net: Network | null, ppl: PeopleGrid | null, t: SolverTuning): Float32Array | null {
+  if (!net && !ppl) return null;
   // a coarse cell is worth the best spot inside it, so a cell holding one town is not passed over
-  coarsePrior = new Float32Array(COARSE_N);
+  const grid = new Float32Array(COARSE_N);
   for (let k = 0; k < COARSE_N; k++) {
     const ll = coarseLatLon(k);
     let best = 0;
     for (let a = -1.5; a <= 1.5; a++) {
       for (let b = -1.5; b <= 1.5; b++) {
-        best = Math.max(best, prior(ll.lat + (a * COARSE_STEP) / 4, ll.lon + (b * COARSE_STEP) / 4));
+        best = Math.max(best, priorWith(ll.lat + (a * COARSE_STEP) / 4, ll.lon + (b * COARSE_STEP) / 4, net, ppl, t));
       }
     }
-    coarsePrior[k] = best;
+    grid[k] = best;
   }
+  return grid;
+}
+
+function ensureCoarsePrior(): Float32Array | null {
+  if (!network && !people) return null;
+  if (coarsePrior) return coarsePrior;
+  coarsePrior = buildCoarsePrior(network, people, tuning);
   return coarsePrior;
 }
 
@@ -95,9 +159,9 @@ export function warmPrior(): void {
 }
 
 /** 0 for dark, 1 for a city centre. Blended between cell centres so there are no steps to snap to. */
-function builtUp(lat: number, lon: number): number {
-  if (!people) return 0;
-  const { w, h, data } = people;
+function builtUp(lat: number, lon: number, ppl: PeopleGrid | null): number {
+  if (!ppl) return 0;
+  const { w, h, data } = ppl;
   const fy = Math.min(h - 1, Math.max(0, ((90 - lat) / 180) * h - 0.5));
   const fx = (((((lon + 180) % 360) + 360) % 360) / 360) * w - 0.5;
   const y0 = Math.floor(fy);
@@ -112,37 +176,33 @@ function builtUp(lat: number, lon: number): number {
   return (top * (1 - ty) + bottom * ty) / 255;
 }
 
-/** What a spot gains, in log-likelihood units, for being somewhere people actually are. */
-function prior(lat: number, lon: number): number {
+function priorWith(lat: number, lon: number, net: Network | null, ppl: PeopleGrid | null, t: SolverTuning): number {
   let p = 0;
-  if (network && tuning.landBonus > 0 && network.isLand(lat, lon)) p += tuning.landBonus;
-  if (people && tuning.peopleBonus > 0) p += tuning.peopleBonus * builtUp(lat, lon);
+  if (net && t.landBonus > 0 && net.isLand(lat, lon)) p += t.landBonus;
+  if (ppl && t.peopleBonus > 0) p += t.peopleBonus * builtUp(lat, lon, ppl);
   return p;
 }
 
+/** What a spot gains, in log-likelihood units, for being somewhere people actually are. */
+function prior(lat: number, lon: number, ctx: SolverContext): number {
+  return priorWith(lat, lon, ctx.network, ctx.people, ctx.tuning);
+}
+
 /** Strengths of the refinements, so tests can measure each one. */
-export const tuning = {
-  /**
-   * How much a spot on land is favoured over open sea, in log-likelihood units (1 is roughly a
-   * one-sigma nudge). Deliberately weak: someone on a ship or a satellite link really can be at sea,
-   * so the sea is never ruled out, it only loses ties.
-   */
-  landBonus: 1,
-  /**
-   * How much a built-up spot (bright at night) is favoured over a dark one, in the same units; a
-   * city centre gets the full amount, a small town a share of it. Also weak: it settles which part
-   * of the likely area to name, it cannot drag the answer out of that area.
-   */
-  peopleBonus: 1.5,
-  /**
-   * Reduce the weight of late replies (detours, busy servers) and implausibly early
-   * per-trip estimates when the trip count is uncertain. 0 disables this weighting.
-   */
-  slowTolerance: 1,
-  /** Extra path length on the first NEAR_KM of any route, as a share: short routes wander more than long ones. */
-  nearExtra: 0.2,
-  /** How strongly mapped undersea-cable detours from network.json fold into expected travel time (0 disables). */
-  cableRouting: 1,
+export const tuning: SolverTuning = { ...DEFAULT_TUNING };
+
+const defaultCtx: SolverContext = {
+  get network() {
+    return network;
+  },
+  get people() {
+    return people;
+  },
+  get tuning() {
+    return tuning;
+  },
+  cities: CITIES,
+  getCoarsePrior: ensureCoarsePrior,
 };
 const NEAR_KM = 3000;
 
@@ -156,11 +216,8 @@ function findCity(name: unknown): City | undefined {
   return CITIES.find((c) => c.name === name);
 }
 
-const DALLAS: City = findCity('Dallas')!;
-const AMSTERDAM: City = findCity('Amsterdam')!;
-
 export function resolveTrueLocation(): LatLon {
-  const c = findCity(simParams.trueCity) ?? DALLAS;
+  const c = findCity(simParams.trueCity) ?? findCity('Dallas')!;
   return { lat: c.lat, lon: c.lon };
 }
 
@@ -226,7 +283,7 @@ export function logLikelihood(p: LatLon, results: PingResult[]): number {
     const u = (d - r.likelyKm) / r.sigmaKm;
     sum += u * u;
   }
-  return -0.5 * sum;
+  return sum === 0 ? 0 : -0.5 * sum;
 }
 
 // ---------- calibration: solve for the visitor's own delay ----------
@@ -286,7 +343,7 @@ let calCost = 0;
  * Best fixed delay and inflation at one point via exact 2D box-constrained ridge least squares.
  * The model is  rtt_i = delay + inflation * (great-circle + cable excess + near excess) * MS_PER_KM.
  */
-function fitAt(P: Prepared, C: CalDataFull, x: number, y: number, z: number, checkFeasible: boolean): boolean {
+function fitAt(P: Prepared, C: CalDataFull, x: number, y: number, z: number, checkFeasible: boolean, nearExtra: number): boolean {
   let sw = 0;
   let sx = 0;
   let sy = 0;
@@ -295,12 +352,12 @@ function fitAt(P: Prepared, C: CalDataFull, x: number, y: number, z: number, che
   let maxDelay = Infinity;
   for (let i = 0; i < P.n; i++) {
     let dot = x * P.ax[i] + y * P.ay[i] + z * P.az[i];
-    if (checkFeasible && dot < P.cosMax[i]) return false;
+    if (checkFeasible && dot < P.cosMax[i] - 1e-12) return false;
     if (dot > 1) dot = 1;
     else if (dot < -1) dot = -1;
     const d = EARTH_RADIUS_KM * Math.acos(dot);
-    if (checkFeasible && d > P.maxKm[i]) return false;
-    const tt = (d + C.excessKm[i] + tuning.nearExtra * (d < NEAR_KM ? d : NEAR_KM)) * MS_PER_KM;
+    if (checkFeasible && d > P.maxKm[i] + 1e-6) return false;
+    const tt = (d + C.excessKm[i] + nearExtra * (d < NEAR_KM ? d : NEAR_KM)) * MS_PER_KM;
     const w = C.w[i];
     sw += w;
     sx += w * tt;
@@ -313,6 +370,7 @@ function fitAt(P: Prepared, C: CalDataFull, x: number, y: number, z: number, che
     if (room < maxDelay) maxDelay = room;
   }
   const swR = sw + RIDGE_O;
+  if (!(swR > 0) || !Number.isFinite(swR)) return false;
   const syR = sy + RIDGE_O * RIDGE_O0;
   const sxxR = sxx + RIDGE_K;
   const sxyR = sxy + RIDGE_K * RIDGE_K0;
@@ -331,6 +389,7 @@ function fitAt(P: Prepared, C: CalDataFull, x: number, y: number, z: number, che
   let cost = C.syy - 2 * k * sxy + k * k * sxx;
   cost += -2 * o * sy + o * o * sw + 2 * o * k * sx;
   cost += RIDGE_K * (k - RIDGE_K0) ** 2 + RIDGE_O * (o - RIDGE_O0) ** 2;
+  if (!Number.isFinite(cost) || !Number.isFinite(o) || !Number.isFinite(k)) return false;
   calO = o;
   calCost = cost;
   calK = k;
@@ -374,11 +433,11 @@ function findFeasibleSeed(P: Prepared, minViolK: number): LatLon | null {
   return bestViol === 0 ? { lat: cLat, lon: wrapLon(cLon) } : null;
 }
 
-function oceanPriorScale(rawLat: number, rawLon: number, rawO: number, minRtt: number): number {
-  if (!network && !people) return 0;
-  if (!network || network.isLand(rawLat, rawLon)) return 1;
-  const near = nearestCityTo({ lat: rawLat, lon: rawLon });
-  if (near.km <= OCEAN_CITY_DIST_KM) return 1;
+function oceanPriorScale(rawLat: number, rawLon: number, rawO: number, minRtt: number, ctx: SolverContext): number {
+  if (!ctx.network && !ctx.people) return 0;
+  if (!ctx.network || ctx.network.isLand(rawLat, rawLon)) return 1;
+  const near = nearestCityTo({ lat: rawLat, lon: rawLon }, ctx.cities);
+  if (ctx.cities.length > 0 && near.km <= OCEAN_CITY_DIST_KM) return 1;
   const net = Math.max(0, minRtt - rawO);
   return Math.max(0, Math.min(1, (OCEAN_GATE_HI_MS - net) / (OCEAN_GATE_HI_MS - OCEAN_GATE_LO_MS)));
 }
@@ -400,9 +459,12 @@ function calibrate(
   feasibleCount: number,
   tinySeed: LatLon | null,
   priorGrid: Float32Array | null,
+  ctx: SolverContext,
 ): CalResult | null {
   const n = P.n;
   if (n < CAL_MIN_RESULTS) return null;
+  const t = ctx.tuning;
+  const net = ctx.network;
   const C: CalDataFull = {
     rawRtt: new Float64Array(n),
     rtt: new Float64Array(n),
@@ -447,19 +509,19 @@ function calibrate(
   updateNoiseScale(null);
 
   const refreshCableDetours = (lat: number, lon: number): void => {
-    if (!network || tuning.cableRouting <= 0 || !network.isLand(lat, lon)) {
+    if (!net || t.cableRouting <= 0 || !net.isLand(lat, lon)) {
       C.excessKm.fill(0);
       C.kMin = CAL_KMIN;
       return;
     }
-    const routes = network.routesFrom({ lat, lon }, anchorLocs);
+    const routes = net.routesFrom({ lat, lon }, anchorLocs);
     let oceanRatioSum = 0;
     let oceanCount = 0;
     for (let i = 0; i < n; i++) {
       const r = routes[i];
       if (r && r.directKm >= 400 && r.hops.some((h) => h.kind === 'cable')) {
         const rawExcess = Math.min(0.85 * r.directKm, Math.max(0, r.km - r.directKm));
-        const ex = rawExcess * tuning.cableRouting;
+        const ex = rawExcess * t.cableRouting;
         C.excessKm[i] = ex;
         oceanRatioSum += ex / r.directKm;
         oceanCount++;
@@ -513,7 +575,7 @@ function calibrate(
   // noise. Use a stronger (Geman–McClure) weight for those early residuals.
   const residualTrust = (i: number, residual: number): number => {
     if (residual <= 0 && (results[i].anchor.roundTrips ?? 1) <= 1) return 1;
-    const z = residual / tuning.slowTolerance;
+    const z = residual / t.slowTolerance;
     const w = 1 / (1 + z * z);
     return z < 0 ? w * w : w;
   };
@@ -532,7 +594,7 @@ function calibrate(
     // First pass: find unconstrained raw basin to decide ocean-aware priorScale without calO coupling.
     for (let fi = 0; fi < feasibleCount; fi++) {
       const k = feasibleIdx[fi];
-      if (!fitAt(P, C, G.x[k], G.y[k], G.z[k], false)) continue;
+      if (!fitAt(P, C, G.x[k], G.y[k], G.z[k], false, t.nearExtra)) continue;
       if (calCost < rawBest) {
         rawBest = calCost;
         rawBo = calO;
@@ -546,12 +608,12 @@ function calibrate(
       }
     }
     if (!Number.isFinite(rawBest)) return null;
-    priorScale = oceanPriorScale(rawLat, rawLon, rawBo, minRtt);
+    priorScale = oceanPriorScale(rawLat, rawLon, rawBo, minRtt, ctx);
     if (priorGrid && priorScale > 0) {
       let best = Infinity;
       for (let fi = 0; fi < feasibleCount; fi++) {
         const k = feasibleIdx[fi];
-        if (!fitAt(P, C, G.x[k], G.y[k], G.z[k], false)) continue;
+        if (!fitAt(P, C, G.x[k], G.y[k], G.z[k], false, t.nearExtra)) continue;
         const sc = calCost - 2 * priorScale * priorGrid[k];
         if (sc < best) {
           best = sc;
@@ -565,20 +627,20 @@ function calibrate(
     }
   } else if (tinySeed) {
     const cl = Math.cos(tinySeed.lat * DEG);
-    if (!fitAt(P, C, cl * Math.cos(tinySeed.lon * DEG), cl * Math.sin(tinySeed.lon * DEG), Math.sin(tinySeed.lat * DEG), true)) {
+    if (!fitAt(P, C, cl * Math.cos(tinySeed.lon * DEG), cl * Math.sin(tinySeed.lon * DEG), Math.sin(tinySeed.lat * DEG), true, t.nearExtra)) {
       return null;
     }
     bo = calO;
     bk = calK;
     bLat = tinySeed.lat;
     bLon = tinySeed.lon;
-    priorScale = oceanPriorScale(bLat, bLon, bo, minRtt);
+    priorScale = oceanPriorScale(bLat, bLon, bo, minRtt, ctx);
   } else {
     return null;
   }
 
-  const useCables = Boolean(network && tuning.cableRouting > 0);
-  const rounds = tuning.slowTolerance > 0 || useCables ? 3 : 1;
+  const useCables = Boolean(net && t.cableRouting > 0);
+  const rounds = t.slowTolerance > 0 || useCables ? 3 : 1;
   for (let round = 0; round < rounds; round++) {
     let best = Infinity;
     if (round > 0) {
@@ -588,12 +650,12 @@ function calibrate(
       const pz = Math.sin(bLat * DEG);
       const farQuad = CAL_FAR_QUAD * farQuadGate(bo);
       // Refresh IRLS trust weights before updating noiseScale and cable detours.
-      if (tuning.slowTolerance > 0) {
+      if (t.slowTolerance > 0) {
         for (let i = 0; i < n; i++) {
           let dot = px * P.ax[i] + py * P.ay[i] + pz * P.az[i];
           dot = dot > 1 ? 1 : dot < -1 ? -1 : dot;
           const d = EARTH_RADIUS_KM * Math.acos(dot);
-          const tt = (d + C.excessKm[i] + tuning.nearExtra * (d < NEAR_KM ? d : NEAR_KM)) * MS_PER_KM;
+          const tt = (d + C.excessKm[i] + t.nearExtra * (d < NEAR_KM ? d : NEAR_KM)) * MS_PER_KM;
           const tr = Math.max(0, C.rtt[i] - bo);
           const uMs = UNCERTAINTY_WEIGHT * C.slackKm[i] * MS_PER_KM;
           const st = Math.hypot(s0[i] + CAL_S1 * tr + farQuad * tr * tr, uMs) * noiseScale[i];
@@ -628,8 +690,8 @@ function calibrate(
         for (let ib = -steps; ib <= steps; ib++) {
           const pt = wrapLatLon(lat0 + ia * step, lon0 + ib * step * lonScale);
           const cl = Math.cos(pt.lat * DEG);
-          if (!fitAt(P, C, cl * Math.cos(pt.lon * DEG), cl * Math.sin(pt.lon * DEG), Math.sin(pt.lat * DEG), true)) continue;
-          const sc = calCost - (priorScale > 0 ? 2 * priorScale * prior(pt.lat, pt.lon) : 0);
+          if (!fitAt(P, C, cl * Math.cos(pt.lon * DEG), cl * Math.sin(pt.lon * DEG), Math.sin(pt.lat * DEG), true, t.nearExtra)) continue;
+          const sc = calCost - (priorScale > 0 ? 2 * priorScale * prior(pt.lat, pt.lon, ctx) : 0);
           if (sc < best) {
             best = sc;
             bo = calO;
@@ -643,7 +705,7 @@ function calibrate(
   }
 
   const finalFarQuad = CAL_FAR_QUAD * farQuadGate(bo);
-  if (tuning.slowTolerance > 0) {
+  if (t.slowTolerance > 0) {
     const cl = Math.cos(bLat * DEG);
     const sl = Math.sin(bLat * DEG);
     const bx = cl * Math.cos(bLon * DEG);
@@ -653,7 +715,7 @@ function calibrate(
       if (dot > 1) dot = 1;
       else if (dot < -1) dot = -1;
       const d = EARTH_RADIUS_KM * Math.acos(dot);
-      const tt = (d + C.excessKm[i] + tuning.nearExtra * (d < NEAR_KM ? d : NEAR_KM)) * MS_PER_KM;
+      const tt = (d + C.excessKm[i] + t.nearExtra * (d < NEAR_KM ? d : NEAR_KM)) * MS_PER_KM;
       const tr = Math.max(0, C.rtt[i] - bo);
       const uMs = UNCERTAINTY_WEIGHT * C.slackKm[i] * MS_PER_KM;
       const st = Math.hypot(s0[i] + CAL_S1 * tr + finalFarQuad * tr * tr, uMs) * noiseScale[i];
@@ -667,13 +729,13 @@ function calibrate(
     const r = results[i];
     const tr = Math.max(0, C.rtt[i] - bo);
     const path = Math.max(0, tr / perKm - C.excessKm[i]);
-    const nearScale = 1 + tuning.nearExtra;
+    const nearScale = 1 + t.nearExtra;
     const near = path < nearScale * NEAR_KM;
-    const likely = Math.min(r.maxKm, Math.max(0, near ? path / nearScale : path - tuning.nearExtra * NEAR_KM));
+    const likely = Math.min(r.maxKm, Math.max(0, near ? path / nearScale : path - t.nearExtra * NEAR_KM));
     const uMs = UNCERTAINTY_WEIGHT * C.slackKm[i] * MS_PER_KM;
     const st = Math.hypot(s0[i] + CAL_S1 * tr + finalFarQuad * tr * tr, uMs) * noiseScale[i];
-    const sigma = st / perKm / (near ? nearScale : 1) / Math.sqrt(trust[i]);
-    calibrated[i] = { ...r, likelyKm: likely, sigmaKm: sigma };
+    const sigma = st / perKm / (near ? nearScale : 1) / Math.sqrt(Math.max(1e-6, trust[i]));
+    calibrated[i] = { ...r, anchor: { ...r.anchor }, likelyKm: likely, sigmaKm: sigma };
     P.likely[i] = likely;
     P.invSigma[i] = 1 / sigma;
   }
@@ -753,14 +815,14 @@ function evalFeasiblePoint(P: Prepared, lat: number, lon: number): boolean {
   let sum = 0;
   for (let i = 0; i < P.n; i++) {
     let dot = x * P.ax[i] + y * P.ay[i] + z * P.az[i];
-    if (dot < P.cosMax[i]) {
+    if (dot < P.cosMax[i] - 1e-12) {
       outViol = 1;
       return false;
     }
     if (dot > 1) dot = 1;
     else if (dot < -1) dot = -1;
     const d = EARTH_RADIUS_KM * Math.acos(dot);
-    if (d > P.maxKm[i]) {
+    if (d > P.maxKm[i] + 1e-6) {
       outViol = 1;
       return false;
     }
@@ -773,9 +835,9 @@ function evalFeasiblePoint(P: Prepared, lat: number, lon: number): boolean {
 }
 
 /** Single ranking: any feasible point beats any infeasible one; infeasible ones rank by violation. */
-function score(lat: number, lon: number, priorScale: number): number {
+function score(lat: number, lon: number, priorScale: number, ctx: SolverContext): number {
   if (outViol > 0) return -1e12 - outViol;
-  return outLogL + (priorScale > 0 ? priorScale * prior(lat, lon) : 0);
+  return outLogL + (priorScale > 0 ? priorScale * prior(lat, lon, ctx) : 0);
 }
 
 // Coarse global grid, built once. Two buffers prevent recursive Pruner 2 calls from aliasing outer state.
@@ -784,8 +846,12 @@ const COARSE_ROWS = 180 / COARSE_STEP;
 const COARSE_COLS = 360 / COARSE_STEP;
 const COARSE_N = COARSE_ROWS * COARSE_COLS;
 const KM_PER_DEG = EARTH_RADIUS_KM * DEG;
-const feasibleIdxBuf = new Int32Array(COARSE_N);
-const feasibleIdxBuf2 = new Int32Array(COARSE_N);
+let feasibleIdxBuf: Int32Array | null = null;
+let feasibleIdxBuf2: Int32Array | null = null;
+function getFeasibleBuf(primary: boolean): Int32Array {
+  if (primary) return (feasibleIdxBuf ??= new Int32Array(COARSE_N));
+  return (feasibleIdxBuf2 ??= new Int32Array(COARSE_N));
+}
 let coarse: { x: Float64Array; y: Float64Array; z: Float64Array; area: Float64Array } | null = null;
 
 function coarseGrid() {
@@ -822,17 +888,20 @@ function wrapLon(lon: number): number {
   return ((((lon + 180) % 360) + 360) % 360) - 180;
 }
 
-function nearestCityTo(p: LatLon): { city: City; km: number } {
-  let city = CITIES[0];
+function nearestCityTo(p: LatLon, cities: readonly City[] = CITIES): { city: City; km: number } {
+  if (cities.length === 0) {
+    return { city: { name: '', country: '', lat: p.lat, lon: p.lon }, km: 0 };
+  }
+  let city = cities[0];
   let km = Infinity;
-  for (const c of CITIES) {
+  for (const c of cities) {
     const d = haversineKm(p, c);
     if (d < km) {
       km = d;
       city = c;
     }
   }
-  return { city, km };
+  return { city: { ...city }, km };
 }
 
 /** Geodesic radius of a spherical cap on Earth with the given surface area (cancellation-safe haversine form). */
@@ -849,13 +918,94 @@ const CONF_LOGL = Math.log(1 - 0.6827);
 
 /** Where the visitor most likely is. */
 export function estimate(results: PingResult[]): Estimate {
-  return estimateCore(results, true);
+  return estimateCore(results, true, defaultCtx);
 }
 
-function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
+export interface EstimatorEngineOptions {
+  network?: Network | null;
+  people?: PeopleGrid | null;
+  cities?: readonly City[];
+  tuning?: Partial<SolverTuning>;
+  pruneOutliers?: boolean;
+}
+
+export interface EstimatorEngine {
+  estimate(results: PingResult[]): Estimate;
+  logLikelihood(p: LatLon, results: PingResult[]): number;
+  warm(): void;
+}
+
+/** Creates an isolated, stateless estimator engine that never reads or mutates module-global priors or tuning. */
+export function createEstimatorEngine(opts: EstimatorEngineOptions = {}): EstimatorEngine {
+  const net = opts.network ?? null;
+  const ppl = opts.people ?? null;
+  const cities = opts.cities ?? CITIES;
+  const engineTuning: SolverTuning = { ...DEFAULT_TUNING, ...opts.tuning };
+  const pruneOutliers = opts.pruneOutliers !== false;
+  let enginePrior: Float32Array | null = null;
+  const getCoarsePrior = (): Float32Array | null => {
+    if (!net && !ppl) return null;
+    if (!enginePrior) enginePrior = buildCoarsePrior(net, ppl, engineTuning);
+    return enginePrior;
+  };
+  const ctx: SolverContext = {
+    network: net,
+    people: ppl,
+    tuning: engineTuning,
+    cities,
+    getCoarsePrior,
+  };
+  return {
+    estimate: (results: PingResult[]) => estimateCore(results, pruneOutliers, ctx),
+    logLikelihood,
+    warm: () => {
+      getCoarsePrior();
+    },
+  };
+}
+
+export interface ClaimViolation {
+  anchor: Anchor;
+  rttMs: number;
+  distanceKm: number;
+  maxKm: number;
+  excessKm: number;
+}
+
+export interface ClaimCheck {
+  claim: LatLon;
+  feasible: boolean;
+  ruledOut: boolean;
+  excessKm: number;
+  tightestViolation: ClaimViolation | null;
+  pruned: PingResult[];
+}
+
+/** Checks whether a claimed location satisfies every ping's speed-of-light feasibility disc. */
+export function checkClaimAgainstPings(claim: LatLon, results: readonly PingResult[]): ClaimCheck {
+  let tightest: ClaimViolation | null = null;
+  for (const r of results) {
+    const distanceKm = haversineKm(claim, r.anchor);
+    const excessKm = distanceKm - r.maxKm;
+    if (excessKm > 0 && (!tightest || excessKm > tightest.excessKm)) {
+      tightest = { anchor: r.anchor, rttMs: r.rttMs, distanceKm, maxKm: r.maxKm, excessKm };
+    }
+  }
+  const ruledOut = tightest !== null;
+  return {
+    claim: { lat: claim.lat, lon: claim.lon },
+    feasible: !ruledOut,
+    ruledOut,
+    excessKm: tightest ? tightest.excessKm : 0,
+    tightestViolation: tightest,
+    pruned: [],
+  };
+}
+
+function estimateCore(results: PingResult[], allowPrune: boolean, ctx: SolverContext): Estimate {
   if (results.length === 0) {
     const center = { lat: 0, lon: 0 };
-    const near = nearestCityTo(center);
+    const near = nearestCityTo(center, ctx.cities);
     const whole = 4 * Math.PI * EARTH_RADIUS_KM ** 2;
     return {
       center,
@@ -864,14 +1014,16 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
       nearestCity: near.city,
       nearestCityKm: near.km,
       feasibleAreaKm2: whole,
+      feasible: true,
       calibrated: [],
+      pruned: [],
     };
   }
 
   const P = prepare(results);
   const G = coarseGrid();
   const n = P.n;
-  const fBuf = allowPrune ? feasibleIdxBuf : feasibleIdxBuf2;
+  const fBuf = getFeasibleBuf(allowPrune);
 
   // 0. Pre-filter feasible coarse cells once and share between calibration and scoring.
   let feasibleCount = 0;
@@ -945,15 +1097,23 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
     const dropped = n - maxIn;
     const maxDrop = Math.max(1, Math.floor(n * 0.15));
     if (maxIn >= 5 && dropped >= 1 && dropped <= maxDrop) {
-      const clean = results.filter((_, i) => bestConX * P.ax[i] + bestConY * P.ay[i] + bestConZ * P.az[i] >= P.cosMax[i]);
-      if (clean.length === maxIn) return estimateCore(clean, false);
+      const clean: PingResult[] = [];
+      const droppedPings: PingResult[] = [];
+      for (let i = 0; i < n; i++) {
+        if (bestConX * P.ax[i] + bestConY * P.ay[i] + bestConZ * P.az[i] >= P.cosMax[i]) {
+          clean.push(results[i]);
+        } else {
+          droppedPings.push({ ...results[i], anchor: { ...results[i].anchor } });
+        }
+      }
+      if (clean.length === maxIn) return { ...estimateCore(clean, false, ctx), pruned: droppedPings };
     }
   }
 
-  const priorGrid = ensureCoarsePrior();
-  const cal = calibrate(results, P, G, fBuf, feasibleCount, tinySeed, priorGrid);
-  const calibrated = cal ? cal.calibrated : results.map((r) => ({ ...r }));
-  const priorScale = cal ? cal.priorScale : network || people ? 1 : 0;
+  const priorGrid = ctx.getCoarsePrior();
+  const cal = calibrate(results, P, G, fBuf, feasibleCount, tinySeed, priorGrid, ctx);
+  const calibrated = cal ? cal.calibrated : results.map((r) => ({ ...r, anchor: { ...r.anchor } }));
+  const priorScale = cal ? cal.priorScale : ctx.network || ctx.people ? 1 : 0;
 
   // 1. Coarse global pass over feasible cells only. logLs[k] is NaN where infeasible.
   const logLs = new Float64Array(COARSE_N).fill(NaN);
@@ -992,7 +1152,7 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
   let cLat = start.lat;
   let cLon = start.lon;
   evalPoint(P, cLat, cLon);
-  let cScore = score(cLat, cLon, priorScale);
+  let cScore = score(cLat, cLon, priorScale, ctx);
   let step = COARSE_STEP;
   for (let pass = 0; pass < 5; pass++) {
     const sub = step / 5;
@@ -1003,7 +1163,7 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
       for (let b = -6; b <= 6; b++) {
         const pt = wrapLatLon(baseLat + a * sub, baseLon + b * sub * lonScale);
         evalPoint(P, pt.lat, pt.lon);
-        const s = score(pt.lat, pt.lon, priorScale);
+        const s = score(pt.lat, pt.lon, priorScale, ctx);
         if (s > cScore) {
           cScore = s;
           cLat = pt.lat;
@@ -1028,7 +1188,7 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
       const d = haversineKm(center, r.anchor);
       if (d <= 400) continue;
       const rtt = r.rttMs / Math.max(1, r.anchor.roundTrips ?? 1);
-      const tt = (d + cal.excessKm[i] + tuning.nearExtra * Math.min(d, NEAR_KM)) * MS_PER_KM;
+      const tt = (d + cal.excessKm[i] + ctx.tuning.nearExtra * Math.min(d, NEAR_KM)) * MS_PER_KM;
       const expectedMs = cal.overheadMs + cal.inflation * tt;
       const uMs = UNCERTAINTY_WEIGHT * (r.anchor.uncertaintyKm ?? 0) * MS_PER_KM;
       // Fast-side spread uses half of CAL_S1 because routing noise is right-skewed (detours slow, fiber never fast).
@@ -1048,14 +1208,14 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
         const candDropped = new Set(dropped);
         candDropped.add(s.idx);
         const clean = results.filter((_, i) => !candDropped.has(i));
-        const cleanEst = estimateCore(clean, false);
+        const cleanEst = estimateCore(clean, false, ctx);
         if (cleanEst.overheadMs === undefined || cleanEst.inflation === undefined) continue;
         const r = results[s.idx];
         const d = haversineKm(cleanEst.center, r.anchor);
         let confirmed = d > r.maxKm;
         if (!confirmed) {
           const rtt = r.rttMs / Math.max(1, r.anchor.roundTrips ?? 1);
-          const tt = (d + cal.excessKm[s.idx] + tuning.nearExtra * Math.min(d, NEAR_KM)) * MS_PER_KM;
+          const tt = (d + cal.excessKm[s.idx] + ctx.tuning.nearExtra * Math.min(d, NEAR_KM)) * MS_PER_KM;
           const expectedMs = cleanEst.overheadMs + cleanEst.inflation * tt;
           const uMs = UNCERTAINTY_WEIGHT * (r.anchor.uncertaintyKm ?? 0) * MS_PER_KM;
           const baseSt = Math.hypot(CAL_S0 + 0.1 * Math.max(0, expectedMs - cleanEst.overheadMs), uMs);
@@ -1066,7 +1226,10 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
           bestCleanEst = cleanEst;
         }
       }
-      if (bestCleanEst) return bestCleanEst;
+      if (bestCleanEst) {
+        const droppedPings = results.filter((_, i) => dropped.has(i)).map((r) => ({ ...r, anchor: { ...r.anchor } }));
+        return { ...bestCleanEst, pruned: droppedPings };
+      }
     }
   }
 
@@ -1159,16 +1322,19 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
       // Never shrink past the bounding box of coarse confidence hits.
       if (!cDone && maxHitDeg > 0 && h < maxHitDeg + 0.5 && level > minLevel) continue;
       const last = level === LOCAL_HALF_EXTENTS_DEG.length - 1;
+      const lonHalf = Math.min(180, h / cosC);
       const dLat = (2 * h) / (LOCAL_N - 1);
-      const dLon = dLat / cosC;
+      const dLon = (2 * lonHalf) / (LOCAL_N - 1);
       let cA = 0;
       let cN = 0;
       let fA = 0;
       let fN = 0;
       let localMaxLogL = peakLogL;
       for (let a = 0; a < LOCAL_N; a++) {
+        const rawLat = centerLat - h + a * dLat;
+        if (rawLat > 90 || rawLat < -90) continue;
         for (let b = 0; b < LOCAL_N; b++) {
-          const pt = wrapLatLon(centerLat - h + a * dLat, centerLon - h / cosC + b * dLon);
+          const pt = wrapLatLon(rawLat, centerLon - lonHalf + b * dLon);
           const cellArea = dLat * KM_PER_DEG * dLon * KM_PER_DEG * Math.max(0.01, Math.cos(pt.lat * DEG));
           let ok: boolean;
           if (anyFeasible) {
@@ -1208,7 +1374,7 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
     }
   }
 
-  const near = nearestCityTo(center);
+  const near = nearestCityTo(center, ctx.cities);
   return {
     center,
     peakLogL,
@@ -1216,14 +1382,16 @@ function estimateCore(results: PingResult[], allowPrune: boolean): Estimate {
     nearestCity: near.city,
     nearestCityKm: near.km,
     feasibleAreaKm2: feasibleArea,
+    feasible: anyFeasible,
     overheadMs: cal?.overheadMs,
     inflation: cal?.inflation,
     calibrated,
+    pruned: [],
   };
 }
 
 export function vpnVerdict(results: PingResult[]): VpnVerdict {
-  const claim = findCity(simParams.vpnClaimCity) ?? AMSTERDAM;
+  const claim = findCity(simParams.vpnClaimCity) ?? findCity('Amsterdam')!;
   let excessKm = 0;
   for (const r of results) {
     const over = haversineKm(claim, r.anchor) - r.maxKm;
@@ -1237,9 +1405,11 @@ export function vpnVerdict(results: PingResult[]): VpnVerdict {
 export function runSimulation(opts: {
   trueLoc: LatLon;
   anchors: Anchor[];
+  estimator?: (results: PingResult[]) => Estimate;
   onPing(result: PingResult, all: PingResult[], interim: Estimate): void;
   onDone(all: PingResult[], estimate: Estimate): void;
 }): SimulationRun {
+  const estimateFn = opts.estimator ?? estimate;
   const rng = mulberry32(num(simParams.seed, 1));
 
   // Deterministic shuffle so arrivals hop around the world.
@@ -1266,13 +1436,13 @@ export function runSimulation(opts: {
     timer = null;
     if (cancelled) return;
     if (index >= chosen.length) {
-      opts.onDone(all.slice(), estimate(all));
+      opts.onDone(all.slice(), estimateFn(all));
       return;
     }
     const anchor = chosen[index++];
     const result = toPingResult(anchor, simulateRtt(anchor, opts.trueLoc, rng));
     all.push(result);
-    const interim = estimate(all);
+    const interim = estimateFn(all);
     opts.onPing(result, all.slice(), interim);
     if (cancelled) return;
     if (index >= chosen.length) opts.onDone(all.slice(), interim);

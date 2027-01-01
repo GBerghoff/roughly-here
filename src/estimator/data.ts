@@ -1,5 +1,5 @@
 // Static geography for the estimator: preset cities and ping anchors.
-import type { Anchor, City } from '../types';
+import type { Anchor, City } from '../coreTypes';
 
 type CityRow = [name: string, country: string, lat: number, lon: number];
 
@@ -814,7 +814,7 @@ const CITY_ROWS: CityRow[] = [
   ['Pago Pago', 'American Samoa', -14.27, -170.7],
 ];
 
-export const CITIES: City[] = CITY_ROWS.map(([name, country, lat, lon]) => ({ name, country, lat, lon }));
+export const CITIES: City[] = /* @__PURE__ */ CITY_ROWS.map(([name, country, lat, lon]) => ({ name, country, lat, lon }));
 
 type AnchorRow = [id: string, city: string, country: string, lat: number, lon: number];
 
@@ -861,4 +861,4 @@ const ANCHOR_ROWS: AnchorRow[] = [
   ['akl', 'Auckland', 'New Zealand', -36.85, 174.76],
 ];
 
-export const ANCHORS: Anchor[] = ANCHOR_ROWS.map(([id, city, country, lat, lon]) => ({ id, city, country, lat, lon }));
+export const ANCHORS: Anchor[] = /* @__PURE__ */ ANCHOR_ROWS.map(([id, city, country, lat, lon]) => ({ id, city, country, lat, lon }));

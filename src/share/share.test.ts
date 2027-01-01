@@ -11,7 +11,9 @@ function makeEstimate(country = 'United States'): Estimate {
     nearestCity: { name: 'Chicago', country, lat: 41.88, lon: -87.63 },
     nearestCityKm: 135,
     feasibleAreaKm2: 100000,
+    feasible: true,
     calibrated: [],
+    pruned: [],
   };
 }
 

@@ -4,8 +4,8 @@
 // It answers "how far does data plausibly travel between two places". That is an illustration, not a
 // trace: a browser cannot see the real route. It is still far closer to the truth than a straight line
 // across an ocean, which is what makes it useful to the estimator and worth drawing.
-import { decodeBase64, EARTH_RADIUS_KM } from '../geo';
-import type { LatLon } from '../types';
+import { decodeBase64, EARTH_RADIUS_KM } from '../geoMath';
+import type { LatLon } from '../coreTypes';
 import { isOverLand } from './overland.js';
 
 export interface NetworkFile {
@@ -60,22 +60,72 @@ const LAND_COST_MULT = 1.22;
  */
 const MAX_PLAUSIBLE_DETOUR = 1.95;
 
+const MAX_NET_NODES = 50_000;
+const MAX_NET_HUBS = 10_000;
+const MAX_NET_EDGES = 200_000;
+
+function validateGrid(g: unknown, label: string): { step: number; cols: number; rows: number; bits: string; decoded: Uint8Array } {
+  if (typeof g !== 'object' || g === null || Array.isArray(g)) {
+    throw new TypeError(`${label} must be an object`);
+  }
+  const obj = g as Record<string, unknown>;
+  if (typeof obj.step !== 'number' || typeof obj.cols !== 'number' || typeof obj.rows !== 'number' || typeof obj.bits !== 'string') {
+    throw new TypeError(`${label} has invalid field types`);
+  }
+  if (!Number.isFinite(obj.step) || obj.step <= 0 || !Number.isInteger(obj.cols) || obj.cols <= 0 || !Number.isInteger(obj.rows) || obj.rows <= 0) {
+    throw new RangeError(`${label} dimensions must be positive numbers/integers`);
+  }
+  const cells = obj.cols * obj.rows;
+  if (!Number.isSafeInteger(cells) || cells > 16_777_216) {
+    throw new RangeError(`${label} grid exceeds maximum allowed cell count`);
+  }
+  const decoded = decodeBase64(obj.bits);
+  if (decoded.length < Math.ceil(cells / 8)) {
+    throw new RangeError(`${label}.bits is truncated`);
+  }
+  return { step: obj.step, cols: obj.cols, rows: obj.rows, bits: obj.bits, decoded };
+}
+
 export function createNetwork(file: NetworkFile): Network {
-  const { step, cols, rows } = file.grid;
-  const grid = decodeBase64(file.grid.bits);
-  const rGrid = file.landGrid ? file.landGrid : file.grid;
-  const routeBits = file.landGrid ? decodeBase64(file.landGrid.bits) : grid;
+  if (typeof file !== 'object' || file === null || Array.isArray(file)) {
+    throw new TypeError('network file must be an object');
+  }
+  if (typeof file.cableCount !== 'number' || !Number.isInteger(file.cableCount) || file.cableCount < 0) {
+    throw new RangeError('network.cableCount must be a non-negative integer');
+  }
+  if (!Array.isArray(file.nodeLat) || !Array.isArray(file.nodeLon) || !Array.isArray(file.nodeHub) || !Array.isArray(file.hubNode) || !Array.isArray(file.edges) || typeof file.hubAdj !== 'string') {
+    throw new TypeError('network file is missing required arrays/strings');
+  }
+  const mainGrid = validateGrid(file.grid, 'network.grid');
+  const { step, cols, rows, decoded: grid } = mainGrid;
+  const rGrid = file.landGrid ? validateGrid(file.landGrid, 'network.landGrid') : mainGrid;
+  const routeBits = rGrid.decoded;
   const N = file.nodeLat.length;
   const H = file.hubNode.length;
+  if (N > MAX_NET_NODES || H > MAX_NET_HUBS || file.edges.length > MAX_NET_EDGES * 5) {
+    throw new RangeError('network file exceeds maximum supported graph size');
+  }
+  if (file.nodeLon.length !== N || file.nodeHub.length !== N) {
+    throw new RangeError('network node arrays must have equal lengths');
+  }
+  if (file.edges.length % 5 !== 0) {
+    throw new RangeError('network.edges length must be a multiple of 5');
+  }
   const adjBits = decodeBase64(file.hubAdj);
+  const expectedAdjBits = (H * (H - 1)) / 2;
+  if (adjBits.length < Math.ceil(expectedAdjBits / 8)) {
+    throw new RangeError('network.hubAdj is truncated');
+  }
 
   const isLand = (lat: number, lon: number): boolean => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
     const r = Math.min(rows - 1, Math.max(0, Math.floor((lat + 90) / step)));
     const c = ((Math.floor((lon + 180) / step) % cols) + cols) % cols;
     const i = r * cols + c;
     return ((grid[i >> 3] >> (i & 7)) & 1) === 1;
   };
   const isRouteLand = (lat: number, lon: number): boolean => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
     const r = Math.min(rGrid.rows - 1, Math.max(0, Math.floor((lat + 90) / rGrid.step)));
     const c = ((Math.floor((lon + 180) / rGrid.step) % rGrid.cols) + rGrid.cols) % rGrid.cols;
     const i = r * rGrid.cols + c;
@@ -95,10 +145,28 @@ export function createNetwork(file: NetworkFile): Network {
   const ny = new Float64Array(N);
   const nz = new Float64Array(N);
   for (let i = 0; i < N; i++) {
-    const cl = Math.cos(file.nodeLat[i] * DEG);
-    nx[i] = cl * Math.cos(file.nodeLon[i] * DEG);
-    ny[i] = cl * Math.sin(file.nodeLon[i] * DEG);
-    nz[i] = Math.sin(file.nodeLat[i] * DEG);
+    const lat = file.nodeLat[i];
+    const lon = file.nodeLon[i];
+    const hub = file.nodeHub[i];
+    if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lon !== 'number' || !Number.isFinite(lon)) {
+      throw new RangeError(`network node ${i} has invalid coordinates`);
+    }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      throw new RangeError(`network node ${i} has out-of-range coordinates`);
+    }
+    if (!Number.isInteger(hub) || hub < -1 || hub >= H) {
+      throw new RangeError(`network node ${i} has out-of-range hub index`);
+    }
+    const cl = Math.cos(lat * DEG);
+    nx[i] = cl * Math.cos(lon * DEG);
+    ny[i] = cl * Math.sin(lon * DEG);
+    nz[i] = Math.sin(lat * DEG);
+  }
+  for (let h = 0; h < H; h++) {
+    const node = file.hubNode[h];
+    if (!Number.isInteger(node) || node < 0 || node >= N) {
+      throw new RangeError(`network hub ${h} has out-of-range node index`);
+    }
   }
   const ashore: number[] = [];
   for (let i = 0; i < N; i++) if (file.nodeHub[i] >= 0) ashore.push(i);
@@ -110,6 +178,20 @@ export function createNetwork(file: NetworkFile): Network {
     const a = file.edges[e * 5];
     const b = file.edges[e * 5 + 1];
     const km = file.edges[e * 5 + 2];
+    const cable = file.edges[e * 5 + 3];
+    const line = file.edges[e * 5 + 4];
+    if (!Number.isInteger(a) || a < 0 || a >= N || !Number.isInteger(b) || b < 0 || b >= N) {
+      throw new RangeError(`network edge ${e} has out-of-range node index`);
+    }
+    if (typeof km !== 'number' || !Number.isFinite(km) || km < 0) {
+      throw new RangeError(`network edge ${e} has invalid weight`);
+    }
+    if (!Number.isInteger(cable) || cable < 0 || (file.cableCount > 0 && cable >= file.cableCount)) {
+      throw new RangeError(`network edge ${e} has invalid cable index`);
+    }
+    if (!Number.isInteger(line) || line < 0) {
+      throw new RangeError(`network edge ${e} has invalid line index`);
+    }
     const lo = a < b ? a : b;
     const hi = a < b ? b : a;
     const key = `${lo},${hi}`;
@@ -193,6 +275,7 @@ export function createNetwork(file: NetworkFile): Network {
       const edges = out[u];
       for (let k = 0; k < edges.length; k += 3) {
         const v = edges[k];
+        if (done[v]) continue;
         const edgeKm = edges[k + 1];
         const c = bestCost + edgeKm;
         if (c < cost[v]) {
@@ -239,7 +322,9 @@ export function createNetwork(file: NetworkFile): Network {
       if (last < 0) return { km: directKm, directKm, hops: [{ kind: 'land', from: origin, to: target, km: directKm }] };
 
       const hops: Hop[] = [{ kind: 'land', from: nodeAt(last), to: target, km: bestKm - dist[last] }];
+      let steps = 0;
       for (let v = last; ; ) {
+        if (++steps > N + 1) return null;
         const u = prev[v];
         if (u === -1) {
           hops.push({ kind: 'land', from: origin, to: nodeAt(v), km: dist[v] });

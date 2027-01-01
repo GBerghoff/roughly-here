@@ -8,14 +8,16 @@ import { createUI } from './ui';
 import {
   ANCHORS,
   CITIES,
-  estimate,
   runSimulation,
   resolveTrueLocation,
-  setNetwork,
-  setPeople,
-  vpnVerdict,
-  warmPrior,
 } from './estimator';
+import {
+  checkClaim,
+  createEstimator,
+  createNetwork,
+  type Network,
+  type PeopleGrid,
+} from '../packages/roughlyhere/src/index';
 import { simParams } from './estimator/params';
 import { LIVE_ANCHORS } from './anchors';
 import { runLive } from './probe';
@@ -26,7 +28,7 @@ import { drawCard, reachKm, shareCaption, shareResult } from './share';
 import { createRoutes } from './routes';
 import { createHover } from './hover';
 import { createTruth } from './truth';
-import { createNetwork, type Network, type Route } from './network';
+import type { Route } from './network';
 import { loadCables, loadNetwork, loadPeople, type CableRecord } from './data';
 import { FIBRE_KM_PER_MS, haversineKm, latLonToVec3, vec3ToLatLon } from './geo';
 import { attachTruthToRun, clearHistory, loadHistory, recordRun, type RunRecord } from './history';
@@ -378,9 +380,18 @@ async function boot() {
   let cooldownTimer = 0;
   let lastCooldownSec = -1;
 
+  let people: PeopleGrid | null = null;
+  let siteEstimator = createEstimator({ network, people });
+  const rebuildEstimator = () => {
+    siteEstimator = createEstimator({ network, people });
+  };
+
   // optional, like the network: without it the estimate is only a little less sure of itself
   const peopleReady = loadPeople()
-    .then(setPeople)
+    .then((grid) => {
+      people = grid;
+      rebuildEstimator();
+    })
     .catch((err) => console.warn('[roughly-here] no population hint:', err));
 
   // Load cables independently so a failed network.json never breaks cable hover or 2D cables.
@@ -401,12 +412,12 @@ async function boot() {
         throw new Error('network.json is out of date: run npm run data');
       }
       network = createNetwork(file);
-      setNetwork(network);
+      rebuildEstimator();
       if (finalResult) showRoutes(finalResult.results, finalResult.estimate);
     })
     .catch((err) => console.error('cable network failed to load', err));
 
-  Promise.allSettled([peopleReady, networkReady]).then(() => setTimeout(warmPrior, 0));
+  Promise.allSettled([peopleReady, networkReady]).then(() => setTimeout(() => siteEstimator.warm(), 0));
 
   const setStatusKey = (k: typeof statusKey) => {
     statusKey = k;
@@ -578,7 +589,7 @@ async function boot() {
     if (seed) {
       view.setSpin(false);
       latest = seed;
-      const seedEst = estimate(seed);
+      const seedEst = siteEstimator.estimate(seed);
       view.setResults(seed, seedEst);
       ui.seedPings(seed);
       ui.setEstimate(seedEst);
@@ -633,7 +644,14 @@ async function boot() {
       ui.setTotal(seed ? (lastRunDone > 0 ? lastRunDone : total) : all.length);
       view.setResults(all, est);
       ui.setEstimate(est);
-      const verdict = showVpn ? vpnVerdict(est.calibrated) : null;
+      const verdict = showVpn
+        ? (() => {
+            const claimCity =
+              CITIES.find((c) => c.name === simParams.vpnClaimCity) ?? CITIES.find((c) => c.name === 'Amsterdam')!;
+            const check = checkClaim(claimCity, est.calibrated);
+            return { claim: claimCity, ruledOut: check.ruledOut, excessKm: check.excessKm };
+          })()
+        : null;
       lastVpn = verdict;
       view.setVpn(verdict);
       ui.setVpn(verdict);
@@ -691,6 +709,7 @@ async function boot() {
         anchors: LIVE_ANCHORS,
         seed: seed ?? undefined,
         askAll: query.has('all'),
+        estimator: (pings) => siteEstimator.estimate(pings),
         onPing,
         onFail() {
           total = Math.max(0, total - 1);
@@ -735,6 +754,7 @@ async function boot() {
       run = runSimulation({
         trueLoc: resolveTrueLocation(),
         anchors: ANCHORS,
+        estimator: (pings) => siteEstimator.estimate(pings),
         onPing(result, simAll, interim) {
           if (!seed) {
             onPing(result, simAll, interim, simAll.length);
@@ -742,7 +762,7 @@ async function boot() {
           }
           const prev = seed.find((s) => s.anchor.id === result.anchor.id);
           const merged = mergePingResults(seed, simAll);
-          const est = estimate(merged);
+          const est = siteEstimator.estimate(merged);
           if (!prev) {
             onPing(result, merged, est, simAll.length);
           } else if (result.rttMs < prev.rttMs) {
@@ -763,7 +783,7 @@ async function boot() {
         onDone(simAll, simEst) {
           if (seed) {
             const merged = mergePingResults(seed, simAll);
-            finish(merged, estimate(merged), simParams.vpnEnabled === true);
+            finish(merged, siteEstimator.estimate(merged), simParams.vpnEnabled === true);
           } else {
             finish(simAll, simEst, simParams.vpnEnabled === true);
           }

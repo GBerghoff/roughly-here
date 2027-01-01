@@ -484,4 +484,89 @@ describe('runLive', () => {
     expect(done.all[0].tao).toBe(false);
     expect(done.all[0].coarseMs).toBe(25);
   });
+
+  it('rejects non-opaque HTTP 404/500 responses into onFail with error reasons and tracks runTotal', async () => {
+    stubPerf();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('e404.example')) return new Response(null, { status: 404 });
+        if (url.includes('e500.example')) return new Response(null, { status: 500 });
+        return new Response(null, { status: 204 });
+      }),
+    );
+
+    const fails: Array<[string, string]> = [];
+    const pingTotals: Array<[number | undefined, number | undefined]> = [];
+    await new Promise<void>((resolve) => {
+      runLive({
+        anchors: [
+          makeAnchor('ok', 40.71, -74.01, 'https://ok.example/ping'),
+          makeAnchor('e404', 51.5, -0.1, 'https://e404.example/ping'),
+          makeAnchor('e500', 35.68, 139.69, 'https://e500.example/ping'),
+        ],
+        onPing(_r, _all, _est, runDone, runTotal) {
+          pingTotals.push([runDone, runTotal]);
+        },
+        onFail(anchor, err) {
+          fails.push([anchor.id, err?.message ?? '']);
+        },
+        onDone() {
+          resolve();
+        },
+      });
+    });
+
+    expect(fails.sort((a, b) => a[0].localeCompare(b[0]))).toEqual([
+      ['e404', 'HTTP 404'],
+      ['e500', 'HTTP 500'],
+    ]);
+    expect(pingTotals.length).toBe(1);
+    expect(pingTotals[0][0]).toBe(1);
+    expect(pingTotals[0][1]).toBeLessThanOrEqual(3);
+  });
+
+  it('never probes stale seed URLs during refine and reports runDone/runTotal on onFail', async () => {
+    stubPerf();
+    const hits: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        hits.push(url);
+        if (url.includes('/err500')) return new Response(null, { status: 500 });
+        return new Response(null, { status: 204 });
+      }),
+    );
+
+    const staleAnchor = makeAnchor('a1', 39.96, -83.0, 'https://stale.example/old');
+    const seed: PingResult[] = [
+      { anchor: staleAnchor, rttMs: 12, maxKm: 1300, likelyKm: 500, sigmaKm: 200 },
+    ];
+    const failProgress: Array<[number | undefined, number | undefined]> = [];
+    const stages: string[] = [];
+
+    await new Promise<void>((resolve) => {
+      runLive({
+        anchors: [makeAnchor('a1', 39.96, -83.0, 'https://fresh.example/err500')],
+        seed,
+        onPing() {},
+        onStage(s) {
+          stages.push(s);
+        },
+        onFail(_a, _err, done, total) {
+          failProgress.push([done, total]);
+        },
+        onDone() {
+          resolve();
+        },
+      });
+    });
+
+    expect(hits.some((u) => u.includes('stale.example'))).toBe(false);
+    expect(hits.length).toBe(1);
+    expect(stages).not.toContain('refine');
+    expect(failProgress).toEqual([[0, 0]]);
+  });
 });
